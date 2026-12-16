@@ -34,7 +34,7 @@ The model will be downloaded as:
 
 ### 3. Build whisper.cpp
 ```bash
-cmake -B build
+cmake -B build -DBUILD_SHARED_LIBS=OFF -DGGML_OPENMP=OFF
 cmake --build build -j --config Release
 ```
 
@@ -42,6 +42,10 @@ The Whisper CLI will then be available at:
 ```bash
 build/bin/whisper-cli
 ```
+
+`-DBUILD_SHARED_LIBS=OFF` links `libwhisper` and `libggml` statically into `whisper-cli`. Without it, the default build produces shared libraries (`libwhisper.so.1`, `libggml*.so`) that the CLI cannot find at runtime, failing with `cannot open shared object file: libwhisper.so.1`. `-DGGML_OPENMP=OFF` avoids a runtime dependency on `libgomp`, which is not installed on every system.
+
+Always build whisper.cpp on the machine where Language Tutor runs: the produced binary is linked against the local system libraries and will not run on a machine with an older glibc.
 
 ## Installing Ollama
 This project uses [Ollama](https://ollama.com/) to run the language model locally.
@@ -117,8 +121,64 @@ Using an external API provider is configured through a `.env` file and a command
 
 
 ## Piper
-<i> coming soon...</i>
-<!-- TODO -->
+
+Language Tutor can read the tutor's answers out loud with [Piper](https://github.com/OHF-Voice/piper1-gpl), a local text-to-speech engine designed to run fast on CPU. Reading is disabled by default: enable it with `--voice` at startup, or toggle it at any time during a session with the `/voice` command.
+
+### 1. Download a voice
+
+A Piper voice is a pair of files, `<voice>.onnx` and `<voice>.onnx.json`, that must sit together in the voices directory (by default `./models/piper/`).
+
+The easiest way to get one is the downloader shipped with `piper-tts` (installed with the project): it fetches both files at once.
+
+```bash
+source .venv/bin/activate
+python3 -m piper.download_voices en_GB-northern_english_male-medium --download-dir models/piper
+```
+
+A voice name follows the pattern `<language>_<region>-<name>-<quality>`, for example `fr_FR-siwis-medium` (a medium-quality French voice) or `en_US-lessac-medium`. To discover the available voices, run the same command without arguments:
+
+```bash
+python3 -m piper.download_voices
+```
+
+To download a voice manually instead, the files live on [huggingface.co/rhasspy/piper-voices](https://huggingface.co/rhasspy/piper-voices) under `<language>/<language>_<region>/<name>/<quality>/`:
+
+```bash
+mkdir -p models/piper
+cd models/piper
+base=https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_GB/northern_english_male/medium
+wget ${base}/en_GB-northern_english_male-medium.onnx
+wget ${base}/en_GB-northern_english_male-medium.onnx.json
+```
+
+The voice used by default for each practice language:
+
+| Language   | Default voice                     |
+| ---------- | --------------------------------- |
+| English    | `en_GB-northern_english_male-medium` |
+| French     | `fr_FR-siwis-medium`              |
+| Spanish    | `es_ES-carlfm-x_low`              |
+| German     | `de_DE-thorsten-medium`           |
+| Italian    | `it_IT-riccardo-x_low`            |
+| Portuguese | `pt_BR-faber-medium`              |
+
+To use another voice, pass it to `--piper_voice`, either as a file name inside the voices directory or as a path:
+
+```bash
+python3 tutor.py --voice --piper_voice fr_FR-upmc-medium.onnx
+```
+
+### 2. Practice with the voice on
+
+```bash
+python3 tutor.py --voice
+```
+
+Answers are displayed and then read out loud. Only the tutor's answers are spoken: the `/feedback` review stays written. Markdown markers in answers (bold, headings, links...) are stripped before synthesis so they are not spelled out.
+
+Playback uses `aplay`, the counterpart of `arecord` used for recording. A `Ctrl+C` while the tutor is speaking only stops the reading: the session continues, like stopping a recording.
+
+The voice model is loaded once per session (a few seconds). Synthesis then runs roughly in real time on CPU, and nothing is loaded at all while reading is disabled.
 
 ## Environement variables
 
@@ -130,14 +190,15 @@ The application uses a `.env` file to configure the LLM provider and the Whisper
 | `BASE_URL`                   | Base URL of the LLM provider API. For a local Ollama instance, use `http://127.0.0.1:11434/v1`. For an external provider, use the provider's API base URL.  |
 | `API_KEY`                    | API key used to authenticate with the selected external provider. This variable is not required when using Ollama locally, depending on your configuration. |
 | `DEFAULT_WHISPER_PATH` | Path to the Whisper directory used for speech transcription, for example `/path/to/whisper.cpp`.                                                  |
+| `DEFAULT_PIPER_PATH`   | Path to the Piper voices directory, where the `<voice>.onnx` and `<voice>.onnx.json` files live (default: `./models/piper`).                        |
 
 
 ## Usage
 ```bash
 python3 tutor.py --help
 usage: tutor.py [-h] [--api {mistral,openai,ollama,opencode}] [--model MODEL] [--device DEVICE] [--whisper_path WHISPER_PATH] [--whisper_model WHISPER_MODEL]
-                [--language {fr,en,es,de,it,pt}] [--tutor_prompt TUTOR_PROMPT] [--feedback_prompt FEEDBACK_PROMPT] [--followup] [--feedback_file FEEDBACK_FILE]
-                [--threads THREADS] [--logs_dir LOGS_DIR] [--high_quality]
+                [--language {fr,en,es,de,it,pt}] [--tutor_prompt TUTOR_PROMPT] [--feedback_prompt FEEDBACK_PROMPT] [--followup] [--briefing_file BRIEFING_FILE]
+                [--voice] [--piper_path PIPER_PATH] [--piper_voice PIPER_VOICE] [--threads THREADS] [--logs_dir LOGS_DIR] [--high_quality]
 
 Practice speaking a language with a local Whisper model and AI.
 
@@ -145,22 +206,28 @@ options:
   -h, --help            show this help message and exit
   --api {mistral,openai,ollama,opencode}
                         LLM API
-  --model MODEL         Name of the LLM model to use (e.g., 'qwen3.5:2b', 'open-mistral-7b', llama3.2:3b). Check if model is available on the API (ollama or external) you use on
-                        "api" option.
+  --model MODEL         Name of the LLM model to use (e.g., 'qwen3.5:2b', 'open-mistral-7b', llama3.2:3b). Check if model is available on the API (ollama or
+                        external) you use on "api" option.
   --device DEVICE       ALSA audio device for capture (e.g., 'plughw:0,7'). Use 'arecord -l' to list devices.
   --whisper_path WHISPER_PATH
                         Path to the whisper.cpp directory, for example /path/to/whisper.cpp
   --whisper_model WHISPER_MODEL
-                        Whisper model file.
+                        Whisper model file, by default /path/to/whisper.cpp/models/.
   --language {fr,en,es,de,it,pt}
-                        Language for transcription ('en' for English, 'fr' for French, 'es' for Spanish, 'de' for German, 'it' for Italian, 'pt' for Portuguese).
+                        Language for transcription (e.g., 'en' for English, 'fr' for French).
   --tutor_prompt TUTOR_PROMPT
                         Path to the tutor system prompt file (default: './tutor_system_prompt.txt').
   --feedback_prompt FEEDBACK_PROMPT
                         Path to the feedback system prompt file (default: './feedback_system_prompt.txt').
-  --followup            Follow up on the most recent briefing for this language: the tutor remembers previous topics and suggests the previous priority exercises.
+  --followup            Follow up on the most recent briefing for this language: the tutor remembers previous topics and suggests the previous priority
+                        exercises.
   --briefing_file BRIEFING_FILE
                         Path to a specific briefing file to follow up on (overrides --followup lookup).
+  --voice               Read tutor answers out loud with Piper (can be toggled with /voice).
+  --piper_path PIPER_PATH
+                        Directory containing the Piper voice files (default: './models/piper').
+  --piper_voice PIPER_VOICE
+                        Piper voice to use: a file name inside the Piper directory, or a path to a voice file (default: one voice per language).
   --threads THREADS     Number of CPU threads to use for Whisper.
   --logs_dir LOGS_DIR   Root directory for session logs, stored per language in <logs_dir>/<language> (default: './logs').
   --high_quality        Enable high-quality mode (slower but more accurate transcription).
