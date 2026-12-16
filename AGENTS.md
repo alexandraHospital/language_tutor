@@ -46,6 +46,7 @@ ruff format --check .
 
 - Ne jamais commiter sans que ça ait été dit explicitement par `git commit`
 - Ne jamais pusher sans que ça ait été dit explicitement par `git push`
+- Si besoin de récupérer une branche dans la branche actuelle, utilise `rebase` plutôt que `merge`
 - Commits courts et impératifs : `feat:`, `fix:`, `refactor:`, `test:`, `docs:`, `chore:`, et une description courte de ce qui a été fait.
 - Ne jamais committer directement sur `master` ; passer par une branche + PR.
 - Le nom de la branche créée est court et est inspiré de la feature (par exemple `add_voice_in_response`)
@@ -54,6 +55,7 @@ ruff format --check .
 ## Comportement attendu de l'agent
 
 - Lire le code existant avant de modifier : respecter les conventions en place plutôt que d'imposer les siennes.
+- Ne pas coder avant que je dise `code`. Avant, on discute de la spec et des incohérences, des aspects techniques et fonctionnels.
 - Modifier le minimum de fichiers nécessaire ; pas de refactoring non demandé.
 - Si une demande est ambiguë, poser une question plutôt que de deviner.
 - Après chaque modification significative, résumer : fichiers touchés, décisions prises, tests ajoutés.
