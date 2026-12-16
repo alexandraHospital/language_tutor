@@ -3,19 +3,21 @@
 import argparse
 import datetime
 import os
+import re
 import subprocess
 import sys
 import tempfile
 import time
 import uuid
+import wave
 from pathlib import Path
 
 from dotenv import load_dotenv
 from mistralai.client import Mistral
 from openai import OpenAI
+from piper import PiperVoice
 
 DEFAULT_WHISPER_MODEL = "ggml-tiny.bin"
-DEFAULT_PIPER_PATH = "/home/alex/Documents/python_projects/piper"
 DEFAULT_LOGS_DIR = "./logs"
 DEFAULT_ENV_PATH = "./.env"
 DEFAULT_TUTOR_PROMPT_PATH = "./tutor_system_prompt.txt"
@@ -32,6 +34,19 @@ LANGUAGE_MAP = {
     "de": "German",
     "it": "Italian",
     "pt": "Portuguese",
+}
+
+# Default Piper voice per language: a file name inside the Piper voices
+# directory. A voice is a pair of files downloaded from
+# https://huggingface.co/rhasspy/piper-voices: <name>.onnx and
+# <name>.onnx.json.
+DEFAULT_PIPER_VOICES = {
+    "en": "en_GB-northern_english_male-medium.onnx",
+    "fr": "fr_FR-siwis-medium.onnx",
+    "es": "es_ES-carlfm-x_low.onnx",
+    "de": "de_DE-thorsten-medium.onnx",
+    "it": "it_IT-riccardo-x_low.onnx",
+    "pt": "pt_BR-faber-medium.onnx",
 }
 
 
@@ -81,6 +96,7 @@ def load_prompt(path, name):
 
 def parse_args():
     DEFAULT_WHISPER_PATH = os.getenv("DEFAULT_WHISPER_PATH", "./models/whisper.cpp")
+    DEFAULT_PIPER_PATH = os.getenv("DEFAULT_PIPER_PATH", "./models/piper")
 
     parser = argparse.ArgumentParser(
         description="Practice speaking a language with a local Whisper model and AI."
@@ -148,11 +164,23 @@ def parse_args():
         help="Path to a specific briefing file to follow up on (overrides --followup lookup).",
     )
 
-    # parser.add_argument(
-    #     "--voice",
-    #     action="store_true",
-    #     help="Anwsers are read out loud.",
-    # ) # TODO
+    parser.add_argument(
+        "--voice",
+        action="store_true",
+        help="Read tutor answers out loud with Piper (can be toggled with /voice).",
+    )
+
+    parser.add_argument(
+        "--piper_path",
+        default=DEFAULT_PIPER_PATH,
+        help=f"Directory containing the Piper voice files (default: '{DEFAULT_PIPER_PATH}').",
+    )
+
+    parser.add_argument(
+        "--piper_voice",
+        default=None,
+        help="Piper voice to use: a file name inside the Piper directory, or a path to a voice file (default: one voice per language).",
+    )
 
     parser.add_argument(
         "--threads",
@@ -361,6 +389,134 @@ class WhisperTranscriber:
         return " ".join(lines).strip()
 
 
+def resolve_piper_voice(voice, piper_path, language):
+    """
+    Resolve the Piper voice file for a session.
+
+    `voice` (--piper_voice) is either a path to a voice file or a name
+    inside the Piper voices directory. When empty, the default voice of
+    the practice language is used.
+    """
+    voices_dir = Path(os.path.expanduser(piper_path))
+
+    if voice:
+        voice_path = Path(os.path.expanduser(voice))
+
+        if voice_path.is_absolute():
+            return voice_path
+
+        return voices_dir / voice_path
+
+    return voices_dir / DEFAULT_PIPER_VOICES[language]
+
+
+def clean_text_for_speech(text):
+    """
+    Prepare a tutor answer for speech synthesis.
+
+    Markdown markers carry no meaning when read out loud: Piper would
+    spell them out. Link URLs, emphasis markers, heading hashes and list
+    bullets are stripped, and whitespace is collapsed since speech is
+    linear.
+    """
+    # Links: keep only the visible label.
+    cleaned = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
+
+    # Bold and italic markers.
+    cleaned = cleaned.replace("*", "")
+
+    # Emphasis underscores; snake_case identifiers stay untouched.
+    cleaned = re.sub(r"(?<!\w)_+|_+(?!\w)", "", cleaned)
+
+    # Heading hashes and list bullets at line start.
+    cleaned = re.sub(r"^\s*#+\s*", "", cleaned, flags=re.MULTILINE)
+    cleaned = re.sub(r"^\s*[-•]\s+", "", cleaned, flags=re.MULTILINE)
+
+    # Speech is linear: any run of whitespace becomes one space.
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+class PiperSpeaker:
+    """Read tutor answers out loud with a local Piper voice."""
+
+    def __init__(self, voice_path):
+        self.voice_path = Path(voice_path)
+        self.voice = None
+
+    def load(self):
+        """
+        Load the voice model into memory.
+
+        Called once per session, not at construction: sessions started
+        without --voice only pay the loading cost if /voice is enabled
+        later on.
+        """
+        if self.voice is not None:
+            return
+
+        config_path = Path(f"{self.voice_path}.json")
+        missing = [
+            str(path) for path in (self.voice_path, config_path) if not path.is_file()
+        ]
+
+        if missing:
+            raise FileNotFoundError(
+                f"Piper voice files not found: {', '.join(missing)}\n"
+                "A voice is a pair of files (<voice>.onnx and "
+                "<voice>.onnx.json) downloaded from "
+                "https://huggingface.co/rhasspy/piper-voices."
+            )
+
+        self.voice = PiperVoice.load(str(self.voice_path))
+
+    def speak(self, text):
+        """
+        Read text out loud: synthesize it to a temporary WAV file, then
+        play it with aplay.
+
+        Raise RuntimeError when the voice is not loaded or playback
+        fails; the session loop keeps the practice alive.
+        """
+        if self.voice is None:
+            raise RuntimeError("Piper voice is not loaded (call load() first).")
+
+        cleaned = clean_text_for_speech(text)
+
+        if not cleaned:
+            return
+
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as temp_file:
+            audio_path = Path(temp_file.name)
+
+        try:
+            with wave.open(str(audio_path), "wb") as wav_file:
+                self.voice.synthesize_wav(cleaned, wav_file)
+
+            self._play(audio_path)
+        finally:
+            audio_path.unlink(missing_ok=True)
+
+    def _play(self, audio_path):
+        """
+        Play a WAV file with aplay.
+
+        A Ctrl+C during playback only stops the reading, like stopping a
+        recording: the practice session continues.
+        """
+        try:
+            result = subprocess.run(
+                ["aplay", "-q", str(audio_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        except KeyboardInterrupt:
+            return
+
+        if result.returncode != 0:
+            raise RuntimeError("Piper playback failed:\n" + result.stderr)
+
+
 class EnglishTutor:
     def __init__(self, api, model, tutor_prompt, feedback_prompt):
         self.api = api
@@ -396,21 +552,15 @@ class EnglishTutor:
                 default_headers=default_headers,
             )
 
-            self.messages = [
-                {
-                    "role": "system",
-                    "content": tutor_prompt,
-                }
-            ]
         elif self.api == "mistral":
             self.client = Mistral(api_key=api_key)
 
-            self.messages = [
-                {
-                    "role": "system",
-                    "content": tutor_prompt,
-                }
-            ]
+        self.messages = [
+            {
+                "role": "system",
+                "content": tutor_prompt,
+            }
+        ]
 
         # TODO: add other API
 
@@ -640,6 +790,7 @@ def main():
     language_name = LANGUAGE_MAP[args.language]
     # Session logs are stored per language: <logs_dir>/<language_code>/.
     language_logs_dir = Path(args.logs_dir) / args.language
+    voice_path = resolve_piper_voice(args.piper_voice, args.piper_path, args.language)
 
     print_banner()
 
@@ -649,6 +800,7 @@ def main():
     print(f"  {DIM}BASE URL:{RESET}     {os.getenv('BASE_URL')}")
     print(f"  {DIM}LLM model:{RESET}    {args.model}")
     print(f"  {DIM}Whisper:{RESET}      {args.whisper_model}")
+    print(f"  {DIM}Voice:{RESET}        {voice_path.name if args.voice else 'off'}")
     print(f"{DIM}─" + "─" * 58 + f"{RESET}")
     print()
 
@@ -717,10 +869,20 @@ def main():
             high_quality=args.high_quality,
         )
 
+        # Initialize the Piper speaker. The voice is loaded lazily: a
+        # session started without --voice only pays the loading cost when
+        # /voice is enabled during the session.
+        speaker = PiperSpeaker(voice_path)
+
+        if args.voice:
+            speaker.load()
+
     # A CLI must report any initialization failure instead of crashing.
     except Exception as error:  # noqa: BLE001
         print(f"Initialization error: {error}")
         sys.exit(1)
+
+    voice_enabled = args.voice
 
     print()
     print(f"{REVERSE}{BOLD} Ready! ", end=f"{RESET}")
@@ -730,7 +892,7 @@ def main():
         f"{BOLD}Speak {LIGHT_MAGENTA}{language_name}{RESET}{BOLD} into your microphone.{RESET}"
     )
     print(f"  {CYAN}/feedback{RESET}  get feedback on your {language_name}")
-    # print(f"  {CYAN}/voice to enable or disable reading out loud.") # TODO feature add-reading-out-loud
+    print(f"  {CYAN}/voice{RESET}     toggle reading answers out loud")
     print(f"  {CYAN}/quit{RESET}      end the session")
     print()
 
@@ -775,8 +937,26 @@ def main():
                 print()
                 continue
 
+            if command == "/voice":
+                voice_enabled = not voice_enabled
+
+                if voice_enabled:
+                    try:
+                        speaker.load()
+                    except Exception as error:  # noqa: BLE001
+                        # Enabling voice mid-session must never kill it.
+                        voice_enabled = False
+                        print(f"{YELLOW}Warning:{RESET} Cannot read out loud: {error}")
+                    else:
+                        print("Tutor answers are read out loud.")
+                else:
+                    print("Tutor answers are not read out loud anymore.")
+
+                print()
+                continue
+
             if command:
-                print("Unknown command. Use /feedback or /quit.")
+                print("Unknown command. Use /feedback, /voice or /quit.")
                 continue
 
             with tempfile.NamedTemporaryFile(
@@ -810,16 +990,10 @@ def main():
                 print(f"{DIM}Response time: {response_time:.2f} seconds{RESET}")
                 logger.write_tutor(response)
 
+                if voice_enabled:
+                    speaker.speak(response)
+
                 print()
-
-            #                 if args.voice:
-            #                     # voice = PiperVoice.load(f"{DEFAULT_PIPER_PATH}/en_GB-northern_english_male-medium.onnx")
-
-            #                     piper = PiperVoice(model_path=f"{DEFAULT_PIPER_PATH}/en_GB-northern_english_male-medium.onnx")
-            #                     piper.synthesize_to_file(
-            #                         text="Hello, I'm a synthetizer.",
-            #                         output_file="temp.wav"
-            # )
 
             finally:
                 try:
